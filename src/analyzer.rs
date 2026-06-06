@@ -11,17 +11,16 @@ use std::path::Path;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{
-    Block, Expr, Field, File, FnArg, ImplItem, Item, ItemFn, ItemImpl, ItemStruct, Local, Pat,
-    PatIdent, Signature,
+    Block, Expr, ExprCall, ExprMethodCall, ExprReturn, Field, File, FnArg, GenericArgument,
+    GenericParam, ImplItem, Item, ItemFn, ItemImpl, ItemStruct, Local, Pat, PatIdent,
+    PathArguments, Signature, Stmt, Type,
 };
 
 pub struct OwnershipAnalyzer;
 
 impl OwnershipAnalyzer {
     pub fn analyze_file(path: &Path) -> Result<AnalysisReport, AppError> {
-        // 读取到的 Rust 源码
         let source = fs::read_to_string(path)?;
-        // 表示将源码解析后语法树。
         let file = syn::parse_file(&source)?;
         Ok(Self::analyze_parsed(
             path.to_string_lossy().as_ref(),
@@ -31,15 +30,12 @@ impl OwnershipAnalyzer {
     }
 
     pub fn analyze_source(source_path: &str, source: &str) -> Result<AnalysisReport, AppError> {
-        // 根据输入源码文本解析出的语法树。
         let file = syn::parse_file(source)?;
         Ok(Self::analyze_parsed(source_path, source, &file))
     }
 
     fn analyze_parsed(source_path: &str, source: &str, file: &File) -> AnalysisReport {
-        //当前源码总行数
         let total_lines = source.lines().count().max(1);
-        // 表示整个文件级别的根作用域
         let root_scope = ScopeInfo {
             id: 1,
             label: "file".to_string(),
@@ -50,8 +46,8 @@ impl OwnershipAnalyzer {
                 end_line: total_lines,
                 end_column: 0,
             },
+            lifetimes: Vec::new(),
         };
-        //表示遍历语法树并收集分析结果的访问器
         let mut collector = Collector::new(root_scope);
         collector.visit_file(file);
         collector.into_report(source_path)
@@ -65,12 +61,60 @@ struct Binding {
     span: Span,
 }
 
+#[derive(Debug, Clone)]
+struct BindingState {
+    name: String,
+    kind: VariableKind,
+    type_hint: Option<String>,
+    lifetime: Option<String>,
+    is_reference: bool,
+    moved: bool,
+    borrow_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParameterFlow {
+    Owned,
+    SharedBorrow,
+    MutableBorrow,
+}
+
+#[derive(Debug, Clone)]
+struct ParameterInfo {
+    label: String,
+    flow: ParameterFlow,
+}
+
+#[derive(Debug, Clone)]
+struct CallableSignature {
+    params: Vec<ParameterInfo>,
+    has_receiver: bool,
+    return_type_hint: Option<String>,
+    return_lifetime: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBorrow {
+    source_name: String,
+    is_mutable: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveBorrow {
+    borrower_name: String,
+    is_mutable: bool,
+}
+
 struct Collector {
     scopes: Vec<ScopeInfo>,
     variables: Vec<VariableInfo>,
     events: Vec<OwnershipEvent>,
     scope_stack: Vec<usize>,
-    known_bindings: HashMap<String, usize>,
+    scoped_variables: HashMap<usize, Vec<usize>>,
+    binding_states: HashMap<usize, BindingState>,
+    visible_bindings: HashMap<String, Vec<usize>>,
+    active_borrows: HashMap<String, Vec<ActiveBorrow>>,
+    callable_signatures: HashMap<String, CallableSignature>,
     next_scope_id: usize,
     next_variable_id: usize,
 }
@@ -82,7 +126,11 @@ impl Collector {
             variables: Vec::new(),
             events: Vec::new(),
             scope_stack: vec![1],
-            known_bindings: HashMap::new(),
+            scoped_variables: HashMap::new(),
+            binding_states: HashMap::new(),
+            visible_bindings: HashMap::new(),
+            active_borrows: HashMap::new(),
+            callable_signatures: HashMap::new(),
             next_scope_id: 2,
             next_variable_id: 1,
         }
@@ -104,13 +152,13 @@ impl Collector {
             .expect("root scope is always present")
     }
 
-    fn push_scope(&mut self, label: String, span: Span) {
-        // 表示即将入栈中的新作用域对象
+    fn push_scope(&mut self, label: String, span: Span, lifetimes: Vec<String>) {
         let scope = ScopeInfo {
             id: self.next_scope_id,
             label,
             f_id: Some(self.current_scope_id()),
             range: range_from_span(span),
+            lifetimes,
         };
         self.scope_stack.push(scope.id);
         self.scopes.push(scope);
@@ -118,7 +166,63 @@ impl Collector {
     }
 
     fn pop_scope(&mut self) {
-        let _ = self.scope_stack.pop();
+        let Some(scope_id) = self.scope_stack.pop() else {
+            return;
+        };
+        let Some(scope_range) = self.scope_range(scope_id).cloned() else {
+            return;
+        };
+        let variable_ids = self.scoped_variables.remove(&scope_id).unwrap_or_default();
+        for variable_id in variable_ids.iter().rev().copied() {
+            let Some(state) = self.binding_states.get(&variable_id).cloned() else {
+                continue;
+            };
+            if let Some(source_name) = state.borrow_source.as_deref() {
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::BorrowEnd,
+                    line: scope_range.end_line,
+                    column: scope_range.end_column,
+                    s_id: scope_id,
+                    from: Some(source_name.to_string()),
+                    to: state.name.clone(),
+                    snippet: "scope_end".to_string(),
+                });
+                self.remove_active_borrow(source_name, &state.name);
+            }
+            if self.should_drop(&state) {
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::Drop,
+                    line: scope_range.end_line,
+                    column: scope_range.end_column,
+                    s_id: scope_id,
+                    from: None,
+                    to: state.name.clone(),
+                    snippet: "scope_end".to_string(),
+                });
+                self.mark_binding_moved_by_id(variable_id);
+            }
+        }
+        for variable_id in variable_ids {
+            if let Some(state) = self.binding_states.remove(&variable_id) {
+                let should_remove = if let Some(stack) = self.visible_bindings.get_mut(&state.name)
+                {
+                    let _ = stack.pop();
+                    stack.is_empty()
+                } else {
+                    false
+                };
+                if should_remove {
+                    self.visible_bindings.remove(&state.name);
+                }
+            }
+        }
+    }
+
+    fn scope_range(&self, scope_id: usize) -> Option<&LocationRange> {
+        self.scopes
+            .iter()
+            .find(|scope| scope.id == scope_id)
+            .map(|scope| &scope.range)
     }
 
     fn register_variable(
@@ -127,21 +231,43 @@ impl Collector {
         kind: VariableKind,
         lx: Option<String>,
         syz: Option<String>,
+        lifetime: Option<String>,
     ) {
-        //表示当前完成的变量
-        let variable = VariableInfo {
-            id: self.next_variable_id,
+        let variable_id = self.next_variable_id;
+        let scope_id = self.current_scope_id();
+        let is_reference = lx.as_deref().map(is_reference_type_hint).unwrap_or(false);
+
+        self.variables.push(VariableInfo {
+            id: variable_id,
             name: binding.name.clone(),
-            kind,
+            kind: kind.clone(),
             mutable: binding.mutable,
             declared_at: range_from_span(binding.span),
-            s_id: self.current_scope_id(),
+            s_id: scope_id,
             syz,
-            lx,
-        };
-        self.known_bindings
-            .insert(binding.name.clone(), self.next_variable_id);
-        self.variables.push(variable);
+            lx: lx.clone(),
+            lifetime: lifetime.clone(),
+        });
+        self.binding_states.insert(
+            variable_id,
+            BindingState {
+                name: binding.name.clone(),
+                kind,
+                type_hint: lx,
+                lifetime,
+                is_reference,
+                moved: false,
+                borrow_source: None,
+            },
+        );
+        self.visible_bindings
+            .entry(binding.name)
+            .or_default()
+            .push(variable_id);
+        self.scoped_variables
+            .entry(scope_id)
+            .or_default()
+            .push(variable_id);
         self.next_variable_id += 1;
     }
 
@@ -149,29 +275,52 @@ impl Collector {
         self.events.push(event);
     }
 
+    fn register_callable_signature(&mut self, signature: &Signature) {
+        self.callable_signatures.insert(
+            signature.ident.to_string(),
+            CallableSignature {
+                params: build_parameter_info(signature),
+                has_receiver: signature
+                    .inputs
+                    .first()
+                    .is_some_and(|input| matches!(input, FnArg::Receiver(_))),
+                return_type_hint: return_type_hint(signature),
+                return_lifetime: return_lifetime(signature),
+            },
+        );
+    }
+
     fn collect_signature_inputs(&mut self, signature: &Signature) {
         for input in &signature.inputs {
             match input {
                 FnArg::Receiver(receiver) => {
-                    //self 或 &self 这样的接收者参数绑定信息
-                    let binding = Binding {
-                        name: if receiver.reference.is_some() {
-                            "&self".to_string()
-                        } else {
-                            "self".to_string()
+                    let type_hint = Some(receiver.to_token_stream().to_string());
+                    let lifetime = type_hint
+                        .as_deref()
+                        .and_then(extract_primary_lifetime_from_type_hint);
+                    self.register_variable(
+                        Binding {
+                            name: "self".to_string(),
+                            mutable: receiver.mutability.is_some(),
+                            span: receiver.span(),
                         },
-                        mutable: receiver.mutability.is_some(),
-                        span: receiver.span(),
-                    };
-                    //接收者参数的文本类型
-                    let lx = Some(receiver.to_token_stream().to_string());
-                    self.register_variable(binding, VariableKind::Parameter, lx, None);
+                        VariableKind::Parameter,
+                        type_hint,
+                        None,
+                        lifetime,
+                    );
                 }
                 FnArg::Typed(pat_type) => {
+                    let type_hint = Some(pat_type.ty.to_token_stream().to_string());
+                    let lifetime = extract_primary_lifetime_from_type(&pat_type.ty);
                     for binding in extract_bindings_from_pat(&pat_type.pat) {
-                        // 普通函数参数对应的类型提示
-                        let lx = Some(pat_type.ty.to_token_stream().to_string());
-                        self.register_variable(binding, VariableKind::Parameter, lx, None);
+                        self.register_variable(
+                            binding,
+                            VariableKind::Parameter,
+                            type_hint.clone(),
+                            None,
+                            lifetime.clone(),
+                        );
                     }
                 }
             }
@@ -179,97 +328,513 @@ impl Collector {
     }
 
     fn collect_struct_fields(&mut self, item_struct: &ItemStruct) {
-        self.push_scope(format!("struct {}", item_struct.ident), item_struct.span());
-        //当前正在处理的结构体
-        let syz = item_struct.ident.to_string();
+        self.push_scope(
+            format!("struct {}", item_struct.ident),
+            item_struct.span(),
+            lifetimes_from_generics(&item_struct.generics),
+        );
+        let owner = item_struct.ident.to_string();
         for (index, field) in item_struct.fields.iter().enumerate() {
-            self.register_struct_field(field, index, &syz);
+            self.register_struct_field(field, index, &owner);
         }
         self.pop_scope();
     }
 
-    fn register_struct_field(&mut self, field: &Field, index: usize, syz: &str) {
-        // 结构体字段名
+    fn register_struct_field(&mut self, field: &Field, index: usize, owner: &str) {
         let name = field
             .ident
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("#{index}"));
-        let binding = Binding {
-            name,
-            mutable: false,
-            span: field.span(),
-        };
         self.register_variable(
-            binding,
+            Binding {
+                name,
+                mutable: false,
+                span: field.span(),
+            },
             VariableKind::StructField,
             Some(field.ty.to_token_stream().to_string()),
-            Some(syz.to_string()),
+            Some(owner.to_string()),
+            extract_primary_lifetime_from_type(&field.ty),
         );
     }
 
     fn inspect_local(&mut self, local: &Local) {
-        // 当前 let 模式里解析出的所有变量绑定
         let bindings = extract_bindings_from_pat(&local.pat);
-        if bindings.len() == 1
-            && let Some(init) = &local.init
-            && let Some(event) = self.classify_initializer(&bindings[0].name, &init.expr)
-        {
-            self.register_event(event);
-        }
-
-        //  局部变量推断出的类型提示
-        let lx = infer_type_hint_from_local(local);
+        let primary_name = bindings.first().map(|binding| binding.name.clone());
+        let pending_borrow = if bindings.len() == 1 {
+            local
+                .init
+                .as_ref()
+                .and_then(|init| self.inspect_initializer(bindings[0].name.as_str(), &init.expr))
+        } else {
+            None
+        };
+        let type_hint = self.infer_type_hint_from_local(local);
+        let lifetime = self.infer_lifetime_from_local(local);
         for binding in bindings {
-            self.register_variable(binding, VariableKind::Local, lx.clone(), None);
+            self.register_variable(
+                binding,
+                VariableKind::Local,
+                type_hint.clone(),
+                None,
+                lifetime.clone(),
+            );
+        }
+        if let (Some(target_name), Some(pending_borrow)) = (primary_name, pending_borrow) {
+            self.activate_borrow(
+                &target_name,
+                &pending_borrow.source_name,
+                pending_borrow.is_mutable,
+            );
         }
     }
 
-    fn classify_initializer(&self, target_name: &str, expr: &Expr) -> Option<OwnershipEvent> {
-        if matches!(expr, Expr::Reference(_)) {
-            return None;
-        }
-
-        // 初始化表达式在源码中的位置范围
+    fn inspect_initializer(&mut self, target_name: &str, expr: &Expr) -> Option<PendingBorrow> {
         let position = range_from_span(expr.span());
-        // 当前初始化行为所在的作用域编号
-        let s_id = self.current_scope_id();
-        //初始化表达式转成的源码
+        let scope_id = self.current_scope_id();
         let snippet = expr.to_token_stream().to_string();
 
-        if let Some(source_name) = resolve_path_ident(expr)
-            && self.known_bindings.contains_key(&source_name)
+        if let Expr::Reference(reference) = expr
+            && let Some(source_name) = resolve_path_ident(&reference.expr)
+            && self.lookup_binding_state(&source_name).is_some()
         {
-            return Some(OwnershipEvent {
-                kind: OwnershipEventKind::Move,
+            let kind = if reference.mutability.is_some() {
+                OwnershipEventKind::BorrowMutable
+            } else {
+                OwnershipEventKind::BorrowShared
+            };
+            self.register_event(OwnershipEvent {
+                kind: kind.clone(),
                 line: position.start_line,
                 column: position.start_column,
-                s_id,
-                from: Some(source_name),
+                s_id: scope_id,
+                from: Some(source_name.clone()),
                 to: target_name.to_string(),
-                snippet,
+                snippet: snippet.clone(),
+            });
+            if self.borrow_conflicts(&source_name, kind == OwnershipEventKind::BorrowMutable) {
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::BorrowConflict,
+                    line: position.start_line,
+                    column: position.start_column,
+                    s_id: scope_id,
+                    from: Some(source_name.clone()),
+                    to: target_name.to_string(),
+                    snippet,
+                });
+            }
+            return Some(PendingBorrow {
+                source_name,
+                is_mutable: kind == OwnershipEventKind::BorrowMutable,
             });
         }
 
-        Some(OwnershipEvent {
+        if let Some(source_name) = resolve_path_ident(expr)
+            && let Some(source_state) = self.lookup_binding_state(&source_name).cloned()
+        {
+            if source_state.is_reference {
+                return None;
+            }
+            self.register_event(OwnershipEvent {
+                kind: OwnershipEventKind::Move,
+                line: position.start_line,
+                column: position.start_column,
+                s_id: scope_id,
+                from: Some(source_name.clone()),
+                to: target_name.to_string(),
+                snippet,
+            });
+            self.mark_binding_moved(&source_name);
+            return None;
+        }
+
+        self.register_event(OwnershipEvent {
             kind: OwnershipEventKind::Create,
             line: position.start_line,
             column: position.start_column,
-            s_id,
+            s_id: scope_id,
             from: None,
             to: target_name.to_string(),
             snippet,
-        })
+        });
+        None
+    }
+
+    fn inspect_tail_return_in_block(&mut self, block: &Block) {
+        if let Some(Stmt::Expr(expr, None)) = block.stmts.last() {
+            self.inspect_return_expr(expr);
+        }
+    }
+
+    fn inspect_return_expr(&mut self, expr: &Expr) {
+        let Some(source_name) = resolve_path_ident(expr) else {
+            return;
+        };
+        let Some(state) = self.lookup_binding_state(&source_name).cloned() else {
+            return;
+        };
+        if state.is_reference {
+            return;
+        }
+        let position = range_from_span(expr.span());
+        self.register_event(OwnershipEvent {
+            kind: OwnershipEventKind::ReturnMove,
+            line: position.start_line,
+            column: position.start_column,
+            s_id: self.current_scope_id(),
+            from: Some(source_name.clone()),
+            to: "return".to_string(),
+            snippet: expr.to_token_stream().to_string(),
+        });
+        self.mark_binding_moved(&source_name);
+    }
+
+    fn inspect_function_call(&mut self, expr_call: &ExprCall) {
+        let Some(callable_name) = resolve_callable_name(&expr_call.func) else {
+            return;
+        };
+        if callable_name == "drop" {
+            self.inspect_explicit_drop(expr_call.args.first());
+            return;
+        }
+        let Some(signature) = self.callable_signatures.get(&callable_name).cloned() else {
+            return;
+        };
+        for (arg, parameter) in expr_call.args.iter().zip(signature.params.iter()) {
+            self.inspect_call_argument(&callable_name, parameter, arg, false, expr_call.span());
+        }
+    }
+
+    fn inspect_method_call(&mut self, expr_method_call: &ExprMethodCall) {
+        let callable_name = expr_method_call.method.to_string();
+        let Some(signature) = self.callable_signatures.get(&callable_name).cloned() else {
+            return;
+        };
+        let mut params = signature.params.iter();
+        if signature.has_receiver
+            && let Some(receiver_param) = params.next()
+        {
+            self.inspect_call_argument(
+                &callable_name,
+                receiver_param,
+                &expr_method_call.receiver,
+                true,
+                expr_method_call.span(),
+            );
+        }
+        for (arg, parameter) in expr_method_call.args.iter().zip(params) {
+            self.inspect_call_argument(
+                &callable_name,
+                parameter,
+                arg,
+                false,
+                expr_method_call.span(),
+            );
+        }
+    }
+
+    fn inspect_call_argument(
+        &mut self,
+        callable_name: &str,
+        parameter: &ParameterInfo,
+        arg: &Expr,
+        allow_implicit_borrow: bool,
+        call_span: Span,
+    ) {
+        let target = format!("{callable_name}::{}", parameter.label);
+        match parameter.flow {
+            ParameterFlow::Owned => {
+                let Some(source_name) = resolve_path_ident(arg) else {
+                    return;
+                };
+                let Some(state) = self.lookup_binding_state(&source_name).cloned() else {
+                    return;
+                };
+                if state.is_reference {
+                    return;
+                }
+                let position = range_from_span(arg.span());
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::MoveIntoCall,
+                    line: position.start_line,
+                    column: position.start_column,
+                    s_id: self.current_scope_id(),
+                    from: Some(source_name.clone()),
+                    to: target,
+                    snippet: arg.to_token_stream().to_string(),
+                });
+                self.mark_binding_moved(&source_name);
+            }
+            ParameterFlow::SharedBorrow | ParameterFlow::MutableBorrow => {
+                let source_name = if allow_implicit_borrow {
+                    resolve_path_ident(arg)
+                } else if let Expr::Reference(reference) = arg {
+                    resolve_path_ident(&reference.expr)
+                } else {
+                    None
+                };
+                let Some(source_name) = source_name else {
+                    return;
+                };
+                if self.lookup_binding_state(&source_name).is_none() {
+                    return;
+                }
+                let is_mutable = parameter.flow == ParameterFlow::MutableBorrow;
+                let kind = if is_mutable {
+                    OwnershipEventKind::BorrowMutable
+                } else {
+                    OwnershipEventKind::BorrowShared
+                };
+                let position = range_from_span(arg.span());
+                self.register_event(OwnershipEvent {
+                    kind: kind.clone(),
+                    line: position.start_line,
+                    column: position.start_column,
+                    s_id: self.current_scope_id(),
+                    from: Some(source_name.clone()),
+                    to: target.clone(),
+                    snippet: arg.to_token_stream().to_string(),
+                });
+                if self.borrow_conflicts(&source_name, is_mutable) {
+                    self.register_event(OwnershipEvent {
+                        kind: OwnershipEventKind::BorrowConflict,
+                        line: position.start_line,
+                        column: position.start_column,
+                        s_id: self.current_scope_id(),
+                        from: Some(source_name.clone()),
+                        to: target.clone(),
+                        snippet: arg.to_token_stream().to_string(),
+                    });
+                }
+                let call_range = range_from_span(call_span);
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::BorrowEnd,
+                    line: call_range.end_line,
+                    column: call_range.end_column,
+                    s_id: self.current_scope_id(),
+                    from: Some(source_name),
+                    to: target,
+                    snippet: "call_end".to_string(),
+                });
+            }
+        }
+    }
+
+    fn inspect_explicit_drop(&mut self, arg: Option<&Expr>) {
+        let Some(arg) = arg else {
+            return;
+        };
+        let Some(source_name) = resolve_path_ident(arg) else {
+            return;
+        };
+        let Some(state) = self.lookup_binding_state(&source_name).cloned() else {
+            return;
+        };
+        if state.is_reference {
+            return;
+        }
+        let position = range_from_span(arg.span());
+        self.register_event(OwnershipEvent {
+            kind: OwnershipEventKind::Drop,
+            line: position.start_line,
+            column: position.start_column,
+            s_id: self.current_scope_id(),
+            from: None,
+            to: source_name.clone(),
+            snippet: "drop(...)".to_string(),
+        });
+        self.mark_binding_moved(&source_name);
+    }
+
+    fn infer_type_hint_from_local(&self, local: &Local) -> Option<String> {
+        match &local.pat {
+            Pat::Type(type_pat) => Some(type_pat.ty.to_token_stream().to_string()),
+            _ => local
+                .init
+                .as_ref()
+                .and_then(|init| self.infer_type_hint_from_expr(&init.expr)),
+        }
+    }
+
+    fn infer_type_hint_from_expr(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Path(_) => resolve_path_ident(expr).and_then(|name| {
+                self.lookup_binding_state(&name)
+                    .and_then(|state| state.type_hint.clone())
+            }),
+            Expr::Call(expr_call) => resolve_callable_name(&expr_call.func).and_then(|name| {
+                self.callable_signatures
+                    .get(&name)
+                    .and_then(|signature| signature.return_type_hint.clone())
+            }),
+            Expr::Reference(reference) => {
+                self.infer_type_hint_from_expr(&reference.expr)
+                    .map(|inner| {
+                        if reference.mutability.is_some() {
+                            format!("&mut {inner}")
+                        } else {
+                            format!("&{inner}")
+                        }
+                    })
+            }
+            _ => infer_direct_type_hint_from_expr(expr),
+        }
+    }
+
+    fn infer_lifetime_from_local(&self, local: &Local) -> Option<String> {
+        match &local.pat {
+            Pat::Type(type_pat) => extract_primary_lifetime_from_type(&type_pat.ty),
+            _ => local
+                .init
+                .as_ref()
+                .and_then(|init| self.infer_lifetime_from_expr(&init.expr)),
+        }
+    }
+
+    fn infer_lifetime_from_expr(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Path(_) => resolve_path_ident(expr).and_then(|name| {
+                self.lookup_binding_state(&name)
+                    .and_then(|state| state.lifetime.clone())
+            }),
+            Expr::Call(expr_call) => resolve_callable_name(&expr_call.func).and_then(|name| {
+                self.callable_signatures
+                    .get(&name)
+                    .and_then(|signature| signature.return_lifetime.clone())
+            }),
+            Expr::Reference(reference) => resolve_path_ident(&reference.expr).and_then(|name| {
+                self.lookup_binding_state(&name)
+                    .and_then(|state| state.lifetime.clone())
+            }),
+            _ => None,
+        }
+    }
+
+    fn lookup_binding_state(&self, name: &str) -> Option<&BindingState> {
+        self.visible_bindings
+            .get(name)
+            .and_then(|stack| stack.last())
+            .and_then(|variable_id| self.binding_states.get(variable_id))
+    }
+
+    fn activate_borrow(&mut self, borrower_name: &str, source_name: &str, is_mutable: bool) {
+        let Some(variable_id) = self
+            .visible_bindings
+            .get(borrower_name)
+            .and_then(|stack| stack.last())
+            .copied()
+        else {
+            return;
+        };
+        let source_metadata = self.lookup_binding_state(source_name).cloned();
+        if let Some(state) = self.binding_states.get_mut(&variable_id) {
+            state.borrow_source = Some(source_name.to_string());
+            state.is_reference = true;
+            if state.type_hint.is_none() {
+                state.type_hint = Some(
+                    match source_metadata
+                        .as_ref()
+                        .and_then(|source| source.type_hint.as_deref())
+                    {
+                        Some(source_type) if is_mutable => format!("&mut {source_type}"),
+                        Some(source_type) => format!("&{source_type}"),
+                        None if is_mutable => "&mut 借用".to_string(),
+                        None => "&借用".to_string(),
+                    },
+                );
+            }
+            if state.lifetime.is_none() {
+                state.lifetime = source_metadata
+                    .as_ref()
+                    .and_then(|source| source.lifetime.clone());
+            }
+        }
+        if let Some(variable) = self
+            .variables
+            .iter_mut()
+            .find(|variable| variable.id == variable_id)
+        {
+            if variable.lx.is_none() {
+                variable.lx = self
+                    .binding_states
+                    .get(&variable_id)
+                    .and_then(|state| state.type_hint.clone());
+            }
+            if variable.lifetime.is_none() {
+                variable.lifetime = self
+                    .binding_states
+                    .get(&variable_id)
+                    .and_then(|state| state.lifetime.clone());
+            }
+        }
+        self.active_borrows
+            .entry(source_name.to_string())
+            .or_default()
+            .push(ActiveBorrow {
+                borrower_name: borrower_name.to_string(),
+                is_mutable,
+            });
+    }
+
+    fn remove_active_borrow(&mut self, source_name: &str, borrower_name: &str) {
+        if let Some(active) = self.active_borrows.get_mut(source_name) {
+            active.retain(|borrow| borrow.borrower_name != borrower_name);
+            if active.is_empty() {
+                self.active_borrows.remove(source_name);
+            }
+        }
+    }
+
+    fn borrow_conflicts(&self, source_name: &str, is_mutable: bool) -> bool {
+        let Some(active) = self.active_borrows.get(source_name) else {
+            return false;
+        };
+        if is_mutable {
+            !active.is_empty()
+        } else {
+            active.iter().any(|borrow| borrow.is_mutable)
+        }
+    }
+
+    fn should_drop(&self, state: &BindingState) -> bool {
+        matches!(state.kind, VariableKind::Local | VariableKind::Parameter)
+            && !state.is_reference
+            && !state.moved
+    }
+
+    fn mark_binding_moved(&mut self, name: &str) {
+        let Some(variable_id) = self
+            .visible_bindings
+            .get(name)
+            .and_then(|stack| stack.last())
+            .copied()
+        else {
+            return;
+        };
+        self.mark_binding_moved_by_id(variable_id);
+    }
+
+    fn mark_binding_moved_by_id(&mut self, variable_id: usize) {
+        if let Some(state) = self.binding_states.get_mut(&variable_id) {
+            state.moved = true;
+        }
     }
 }
 
 impl<'ast> Visit<'ast> for Collector {
     fn visit_item_fn(&mut self, item_fn: &'ast ItemFn) {
-        self.push_scope(format!("fn {}", item_fn.sig.ident), item_fn.block.span());
+        self.register_callable_signature(&item_fn.sig);
+        self.push_scope(
+            format!("fn {}", item_fn.sig.ident),
+            item_fn.block.span(),
+            lifetimes_from_generics(&item_fn.sig.generics),
+        );
         self.collect_signature_inputs(&item_fn.sig);
         for stmt in &item_fn.block.stmts {
             self.visit_stmt(stmt);
         }
+        self.inspect_tail_return_in_block(&item_fn.block);
         self.pop_scope();
     }
 
@@ -278,14 +843,24 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_item_impl(&mut self, item_impl: &'ast ItemImpl) {
-        self.push_scope("impl".to_string(), item_impl.span());
+        self.push_scope(
+            "impl".to_string(),
+            item_impl.span(),
+            lifetimes_from_generics(&item_impl.generics),
+        );
         for item in &item_impl.items {
             if let ImplItem::Fn(method) = item {
-                self.push_scope(format!("fn {}", method.sig.ident), method.block.span());
+                self.register_callable_signature(&method.sig);
+                self.push_scope(
+                    format!("fn {}", method.sig.ident),
+                    method.block.span(),
+                    lifetimes_from_generics(&method.sig.generics),
+                );
                 self.collect_signature_inputs(&method.sig);
                 for stmt in &method.block.stmts {
                     self.visit_stmt(stmt);
                 }
+                self.inspect_tail_return_in_block(&method.block);
                 self.pop_scope();
             }
         }
@@ -298,11 +873,28 @@ impl<'ast> Visit<'ast> for Collector {
     }
 
     fn visit_block(&mut self, block: &'ast Block) {
-        self.push_scope("block".to_string(), block.span());
+        self.push_scope("block".to_string(), block.span(), Vec::new());
         for stmt in &block.stmts {
             self.visit_stmt(stmt);
         }
         self.pop_scope();
+    }
+
+    fn visit_expr_call(&mut self, expr_call: &'ast ExprCall) {
+        self.inspect_function_call(expr_call);
+        syn::visit::visit_expr_call(self, expr_call);
+    }
+
+    fn visit_expr_method_call(&mut self, expr_method_call: &'ast ExprMethodCall) {
+        self.inspect_method_call(expr_method_call);
+        syn::visit::visit_expr_method_call(self, expr_method_call);
+    }
+
+    fn visit_expr_return(&mut self, expr_return: &'ast ExprReturn) {
+        if let Some(expr) = &expr_return.expr {
+            self.inspect_return_expr(expr);
+        }
+        syn::visit::visit_expr_return(self, expr_return);
     }
 
     fn visit_item(&mut self, item: &'ast Item) {
@@ -315,8 +907,67 @@ impl<'ast> Visit<'ast> for Collector {
     }
 }
 
+fn build_parameter_info(signature: &Signature) -> Vec<ParameterInfo> {
+    let mut params = Vec::new();
+    let mut index = 1;
+    for input in &signature.inputs {
+        match input {
+            FnArg::Receiver(receiver) => params.push(ParameterInfo {
+                label: "self".to_string(),
+                flow: if receiver.reference.is_some() {
+                    if receiver.mutability.is_some() {
+                        ParameterFlow::MutableBorrow
+                    } else {
+                        ParameterFlow::SharedBorrow
+                    }
+                } else {
+                    ParameterFlow::Owned
+                },
+            }),
+            FnArg::Typed(pat_type) => {
+                let label = extract_bindings_from_pat(&pat_type.pat)
+                    .first()
+                    .map(|binding| binding.name.clone())
+                    .unwrap_or_else(|| format!("arg{index}"));
+                params.push(ParameterInfo {
+                    label,
+                    flow: flow_from_type(&pat_type.ty),
+                });
+                index += 1;
+            }
+        }
+    }
+    params
+}
+
+fn return_type_hint(signature: &Signature) -> Option<String> {
+    match &signature.output {
+        syn::ReturnType::Default => None,
+        syn::ReturnType::Type(_, ty) => Some(ty.to_token_stream().to_string()),
+    }
+}
+
+fn return_lifetime(signature: &Signature) -> Option<String> {
+    match &signature.output {
+        syn::ReturnType::Default => None,
+        syn::ReturnType::Type(_, ty) => extract_primary_lifetime_from_type(ty),
+    }
+}
+
+fn flow_from_type(ty: &Type) -> ParameterFlow {
+    match ty {
+        Type::Reference(reference) => {
+            if reference.mutability.is_some() {
+                ParameterFlow::MutableBorrow
+            } else {
+                ParameterFlow::SharedBorrow
+            }
+        }
+        _ => ParameterFlow::Owned,
+    }
+}
+
 fn extract_bindings_from_pat(pat: &Pat) -> Vec<Binding> {
-    // 从模式里提取出的所有变量绑定集合
     let mut bindings = Vec::new();
     match pat {
         Pat::Ident(PatIdent {
@@ -367,26 +1018,9 @@ fn extract_bindings_from_pat(pat: &Pat) -> Vec<Binding> {
     bindings
 }
 
-fn infer_type_hint_from_local(local: &Local) -> Option<String> {
-    match &local.pat {
-        Pat::Type(type_pat) => Some(type_pat.ty.to_token_stream().to_string()),
-        _ => local
-            .init
-            .as_ref()
-            .and_then(|init| infer_type_hint_from_expr(&init.expr)),
-    }
-}
-
-fn infer_type_hint_from_expr(expr: &Expr) -> Option<String> {
+fn infer_direct_type_hint_from_expr(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Struct(expr_struct) => Some(expr_struct.path.to_token_stream().to_string()),
-        Expr::Reference(reference) => infer_type_hint_from_expr(&reference.expr).map(|ty| {
-            if reference.mutability.is_some() {
-                format!("&mut {ty}")
-            } else {
-                format!("&{ty}")
-            }
-        }),
         Expr::Lit(expr_lit) => match &expr_lit.lit {
             syn::Lit::Str(_) => Some("&str".to_string()),
             syn::Lit::ByteStr(_) => Some("&[u8]".to_string()),
@@ -401,12 +1035,22 @@ fn infer_type_hint_from_expr(expr: &Expr) -> Option<String> {
     }
 }
 
+fn resolve_callable_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Path(expr_path) if expr_path.qself.is_none() => expr_path
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string()),
+        Expr::Paren(paren) => resolve_callable_name(&paren.expr),
+        _ => None,
+    }
+}
+
 fn resolve_path_ident(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Path(expr_path) if expr_path.qself.is_none() => {
-            // 路径中的各级路径片段
             let mut segments = expr_path.path.segments.iter();
-            // 单段变量路径中的标识符
             let segment = segments.next()?;
             if segments.next().is_none() {
                 Some(segment.ident.to_string())
@@ -414,14 +1058,71 @@ fn resolve_path_ident(expr: &Expr) -> Option<String> {
                 None
             }
         }
+        Expr::Paren(paren) => resolve_path_ident(&paren.expr),
         _ => None,
     }
 }
 
+fn lifetimes_from_generics(generics: &syn::Generics) -> Vec<String> {
+    generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            GenericParam::Lifetime(lifetime) => {
+                Some(lifetime.lifetime.to_token_stream().to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn extract_primary_lifetime_from_type(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Reference(reference) => reference
+            .lifetime
+            .as_ref()
+            .map(|lifetime| lifetime.to_token_stream().to_string())
+            .or_else(|| extract_primary_lifetime_from_type(&reference.elem)),
+        Type::Path(type_path) => {
+            for segment in &type_path.path.segments {
+                if let PathArguments::AngleBracketed(arguments) = &segment.arguments {
+                    for argument in &arguments.args {
+                        match argument {
+                            GenericArgument::Lifetime(lifetime) => {
+                                return Some(lifetime.to_token_stream().to_string());
+                            }
+                            GenericArgument::Type(inner_type) => {
+                                if let Some(lifetime) =
+                                    extract_primary_lifetime_from_type(inner_type)
+                                {
+                                    return Some(lifetime);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Type::Paren(paren) => extract_primary_lifetime_from_type(&paren.elem),
+        _ => None,
+    }
+}
+
+fn extract_primary_lifetime_from_type_hint(type_hint: &str) -> Option<String> {
+    type_hint
+        .split(|ch: char| ch.is_whitespace() || ch == ',' || ch == '>' || ch == '<')
+        .find(|part| part.starts_with('\''))
+        .map(ToString::to_string)
+}
+
+fn is_reference_type_hint(type_hint: &str) -> bool {
+    type_hint.trim_start().starts_with('&')
+}
+
 fn range_from_span(span: Span) -> LocationRange {
-    //语法节点在源码中的起始位置
     let start = span.start();
-    //结束位置
     let end = span.end();
     LocationRange {
         start_line: start.line,
@@ -437,8 +1138,7 @@ mod tests {
     use crate::model::{OwnershipEventKind, VariableKind};
 
     #[test]
-    fn detects_create_and_move_events() {
-        // 用于测试的示例
+    fn detects_create_move_and_drop_events() {
         let source = r#"
 fn main() {
     let x = String::from("hello");
@@ -446,50 +1146,53 @@ fn main() {
 }
 "#;
 
-        // 示例源码得到的事件与变量
         let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
-        assert_eq!(report.events.len(), 2);
-        assert_eq!(report.events[0].kind, OwnershipEventKind::Create);
-        assert_eq!(report.events[0].to, "x");
-        assert_eq!(report.variables[0].id, 1);
-        assert_eq!(report.events[1].kind, OwnershipEventKind::Move);
-        assert_eq!(report.events[1].from.as_deref(), Some("x"));
-        assert_eq!(report.events[1].to, "y");
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|event| event.kind == OwnershipEventKind::Create && event.to == "x")
+        );
+        assert!(report.events.iter().any(|event| {
+            event.kind == OwnershipEventKind::Move
+                && event.from.as_deref() == Some("x")
+                && event.to == "y"
+        }));
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|event| event.kind == OwnershipEventKind::Drop && event.to == "y")
+        );
     }
 
     #[test]
     fn collects_parameters_struct_fields_and_scopes() {
-        // 用于测试参数、字段与作用域收集的源码。
         let source = r#"
-struct User {
-    name: String,
+struct User<'a> {
+    name: &'a str,
     age: u8,
 }
 
-fn greet(user: User, label: &str) {
+fn greet<'a>(user: User<'a>, label: &'a str) {
     {
         let message = String::from("hi");
-        let alias = message;
+        let alias = &message;
     }
 }
 "#;
 
-        // 分析多种语法结构后结果
         let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
-        assert!(
-            report
-                .variables
-                .iter()
-                .any(|variable| variable.kind == VariableKind::StructField
-                    && variable.name == "name"
-                    && variable.syz.as_deref() == Some("User"))
-        );
-        assert!(
-            report
-                .variables
-                .iter()
-                .any(|variable| variable.kind == VariableKind::Parameter && variable.name == "user")
-        );
+        assert!(report.variables.iter().any(|variable| {
+            variable.kind == VariableKind::StructField
+                && variable.name == "name"
+                && variable.syz.as_deref() == Some("User")
+                && variable.lifetime.as_deref() == Some("'a")
+        }));
+        assert!(report
+            .variables
+            .iter()
+            .any(|variable| variable.kind == VariableKind::Parameter && variable.name == "user"));
         assert!(
             report
                 .scopes
@@ -497,33 +1200,91 @@ fn greet(user: User, label: &str) {
                 .any(|scope| scope.id == 1 && scope.label == "file")
         );
         assert!(report.scopes.iter().any(|scope| scope.label == "fn greet"));
+        assert!(report
+            .scopes
+            .iter()
+            .any(|scope| scope.label == "fn greet" && scope.lifetimes == vec!["'a".to_string()]));
         assert!(report.scopes.iter().any(|scope| scope.label == "block"));
     }
 
     #[test]
-    fn infers_local_type_from_struct_initializer() {
-        // 测试局部变量类型推断的示例
+    fn detects_second_phase_events_and_lifetimes() {
         let source = r#"
-struct Book {
-    title: String,
+fn take_ref(value: &String) {}
+
+fn passthrough(value: String) -> String {
+    value
+}
+
+fn borrow_name<'a>(name: &'a String) -> &'a String {
+    name
 }
 
 fn main() {
-    let book = Book {
-        title: String::from("Rust"),
-    };
+    let value = String::from("hello");
+    {
+        let shared = &value;
+        take_ref(&value);
+    }
+    let moved = passthrough(value);
 }
 "#;
 
-        // 分析结构体初始化表达式的结果
         let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
-        // 从报告里取出的 book 记录
-        let book = report
+        assert!(report.events.iter().any(|event| {
+            event.kind == OwnershipEventKind::BorrowShared
+                && event.from.as_deref() == Some("value")
+                && event.to == "shared"
+        }));
+        assert!(report.events.iter().any(|event| {
+            event.kind == OwnershipEventKind::BorrowEnd
+                && event.from.as_deref() == Some("value")
+                && event.to == "shared"
+        }));
+        assert!(report.events.iter().any(|event| {
+            event.kind == OwnershipEventKind::BorrowShared
+                && event.from.as_deref() == Some("value")
+                && event.to == "take_ref::value"
+        }));
+        assert!(report.events.iter().any(|event| {
+            event.kind == OwnershipEventKind::MoveIntoCall
+                && event.from.as_deref() == Some("value")
+                && event.to == "passthrough::value"
+        }));
+        assert!(report.events.iter().any(|event| {
+            event.kind == OwnershipEventKind::ReturnMove
+                && event.from.as_deref() == Some("value")
+                && event.to == "return"
+        }));
+        let borrow_name_scope = report
+            .scopes
+            .iter()
+            .find(|scope| scope.label == "fn borrow_name")
+            .unwrap();
+        assert_eq!(borrow_name_scope.lifetimes, vec!["'a".to_string()]);
+        let parameter = report
             .variables
             .iter()
-            .find(|variable| variable.name == "book")
+            .find(|variable| variable.name == "name")
             .unwrap();
+        assert_eq!(parameter.lifetime.as_deref(), Some("'a"));
+    }
 
-        assert_eq!(book.lx.as_deref(), Some("Book"));
+    #[test]
+    fn detects_borrow_conflicts() {
+        let source = r#"
+fn main() {
+    let value = String::from("hello");
+    let shared = &value;
+    let mutable = &mut value;
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(report.events.iter().any(|event| {
+            event.kind == OwnershipEventKind::BorrowConflict
+                && event.from.as_deref() == Some("value")
+                && event.to == "mutable"
+        }));
     }
 }
