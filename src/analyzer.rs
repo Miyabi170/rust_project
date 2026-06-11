@@ -65,11 +65,11 @@ struct Binding {
 struct BindingState {
     name: String,
     kind: VariableKind,
-    type_hint: Option<String>,
+    lx: Option<String>,
     lifetime: Option<String>,
-    is_reference: bool,
+    is_ref: bool,
     moved: bool,
-    borrow_source: Option<String>,
+    jy_src: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,20 +89,25 @@ struct ParameterInfo {
 struct CallableSignature {
     params: Vec<ParameterInfo>,
     has_receiver: bool,
-    return_type_hint: Option<String>,
-    return_lifetime: Option<String>,
+    ret_lx: Option<String>,
+    ret_lt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct PendingBorrow {
-    source_name: String,
-    is_mutable: bool,
+    src: String,
+    is_mut: bool,
+}
+
+enum SmartPtrInitializerResult {
+    Unhandled,
+    Handled(Option<PendingBorrow>),
 }
 
 #[derive(Debug, Clone)]
 struct ActiveBorrow {
-    borrower_name: String,
-    is_mutable: bool,
+    jyr: String,
+    is_mut: bool,
 }
 
 struct Collector {
@@ -110,13 +115,13 @@ struct Collector {
     variables: Vec<VariableInfo>,
     events: Vec<OwnershipEvent>,
     scope_stack: Vec<usize>,
-    scoped_variables: HashMap<usize, Vec<usize>>,
-    binding_states: HashMap<usize, BindingState>,
-    visible_bindings: HashMap<String, Vec<usize>>,
-    active_borrows: HashMap<String, Vec<ActiveBorrow>>,
-    callable_signatures: HashMap<String, CallableSignature>,
-    next_scope_id: usize,
-    next_variable_id: usize,
+    vars_by_scope: HashMap<usize, Vec<usize>>,
+    states: HashMap<usize, BindingState>,
+    vis: HashMap<String, Vec<usize>>,
+    act_jy: HashMap<String, Vec<ActiveBorrow>>,
+    next_sid: usize,
+    next_vid: usize,
+    call_sigs: HashMap<String, CallableSignature>,
 }
 
 impl Collector {
@@ -126,13 +131,13 @@ impl Collector {
             variables: Vec::new(),
             events: Vec::new(),
             scope_stack: vec![1],
-            scoped_variables: HashMap::new(),
-            binding_states: HashMap::new(),
-            visible_bindings: HashMap::new(),
-            active_borrows: HashMap::new(),
-            callable_signatures: HashMap::new(),
-            next_scope_id: 2,
-            next_variable_id: 1,
+            vars_by_scope: HashMap::new(),
+            states: HashMap::new(),
+            vis: HashMap::new(),
+            act_jy: HashMap::new(),
+            next_sid: 2,
+            next_vid: 1,
+            call_sigs: HashMap::new(),
         }
     }
 
@@ -154,7 +159,7 @@ impl Collector {
 
     fn push_scope(&mut self, label: String, span: Span, lifetimes: Vec<String>) {
         let scope = ScopeInfo {
-            id: self.next_scope_id,
+            id: self.next_sid,
             label,
             f_id: Some(self.current_scope_id()),
             range: range_from_span(span),
@@ -162,7 +167,7 @@ impl Collector {
         };
         self.scope_stack.push(scope.id);
         self.scopes.push(scope);
-        self.next_scope_id += 1;
+        self.next_sid += 1;
     }
 
     fn pop_scope(&mut self) {
@@ -172,22 +177,22 @@ impl Collector {
         let Some(scope_range) = self.scope_range(scope_id).cloned() else {
             return;
         };
-        let variable_ids = self.scoped_variables.remove(&scope_id).unwrap_or_default();
+        let variable_ids = self.vars_by_scope.remove(&scope_id).unwrap_or_default();
         for variable_id in variable_ids.iter().rev().copied() {
-            let Some(state) = self.binding_states.get(&variable_id).cloned() else {
+            let Some(state) = self.states.get(&variable_id).cloned() else {
                 continue;
             };
-            if let Some(source_name) = state.borrow_source.as_deref() {
+            if let Some(src) = state.jy_src.as_deref() {
                 self.register_event(OwnershipEvent {
                     kind: OwnershipEventKind::BorrowEnd,
                     line: scope_range.end_line,
                     column: scope_range.end_column,
                     s_id: scope_id,
-                    from: Some(source_name.to_string()),
+                    from: Some(src.to_string()),
                     to: state.name.clone(),
                     snippet: "scope_end".to_string(),
                 });
-                self.remove_active_borrow(source_name, &state.name);
+                self.remove_active_borrow(src, &state.name);
             }
             if self.should_drop(&state) {
                 self.register_event(OwnershipEvent {
@@ -203,16 +208,15 @@ impl Collector {
             }
         }
         for variable_id in variable_ids {
-            if let Some(state) = self.binding_states.remove(&variable_id) {
-                let should_remove = if let Some(stack) = self.visible_bindings.get_mut(&state.name)
-                {
+            if let Some(state) = self.states.remove(&variable_id) {
+                let should_remove = if let Some(stack) = self.vis.get_mut(&state.name) {
                     let _ = stack.pop();
                     stack.is_empty()
                 } else {
                     false
                 };
                 if should_remove {
-                    self.visible_bindings.remove(&state.name);
+                    self.vis.remove(&state.name);
                 }
             }
         }
@@ -233,9 +237,9 @@ impl Collector {
         syz: Option<String>,
         lifetime: Option<String>,
     ) {
-        let variable_id = self.next_variable_id;
+        let variable_id = self.next_vid;
         let scope_id = self.current_scope_id();
-        let is_reference = lx.as_deref().map(is_reference_type_hint).unwrap_or(false);
+        let is_ref = lx.as_deref().map(is_reference_type_hint).unwrap_or(false);
 
         self.variables.push(VariableInfo {
             id: variable_id,
@@ -248,27 +252,24 @@ impl Collector {
             lx: lx.clone(),
             lifetime: lifetime.clone(),
         });
-        self.binding_states.insert(
+        self.states.insert(
             variable_id,
             BindingState {
                 name: binding.name.clone(),
                 kind,
-                type_hint: lx,
+                lx,
                 lifetime,
-                is_reference,
+                is_ref,
                 moved: false,
-                borrow_source: None,
+                jy_src: None,
             },
         );
-        self.visible_bindings
-            .entry(binding.name)
-            .or_default()
-            .push(variable_id);
-        self.scoped_variables
+        self.vis.entry(binding.name).or_default().push(variable_id);
+        self.vars_by_scope
             .entry(scope_id)
             .or_default()
             .push(variable_id);
-        self.next_variable_id += 1;
+        self.next_vid += 1;
     }
 
     fn register_event(&mut self, event: OwnershipEvent) {
@@ -276,7 +277,7 @@ impl Collector {
     }
 
     fn register_callable_signature(&mut self, signature: &Signature) {
-        self.callable_signatures.insert(
+        self.call_sigs.insert(
             signature.ident.to_string(),
             CallableSignature {
                 params: build_parameter_info(signature),
@@ -284,8 +285,8 @@ impl Collector {
                     .inputs
                     .first()
                     .is_some_and(|input| matches!(input, FnArg::Receiver(_))),
-                return_type_hint: return_type_hint(signature),
-                return_lifetime: return_lifetime(signature),
+                ret_lx: return_type_hint(signature),
+                ret_lt: return_lifetime(signature),
             },
         );
     }
@@ -382,22 +383,18 @@ impl Collector {
             );
         }
         if let (Some(target_name), Some(pending_borrow)) = (primary_name, pending_borrow) {
-            self.activate_borrow(
-                &target_name,
-                &pending_borrow.source_name,
-                pending_borrow.is_mutable,
-            );
+            self.activate_borrow(&target_name, &pending_borrow.src, pending_borrow.is_mut);
         }
     }
 
     fn inspect_initializer(&mut self, target_name: &str, expr: &Expr) -> Option<PendingBorrow> {
-        let position = range_from_span(expr.span());
+        let pos = range_from_span(expr.span());
         let scope_id = self.current_scope_id();
         let snippet = expr.to_token_stream().to_string();
 
         if let Expr::Reference(reference) = expr
-            && let Some(source_name) = resolve_path_ident(&reference.expr)
-            && self.lookup_binding_state(&source_name).is_some()
+            && let Some(src) = resolve_path_ident(&reference.expr)
+            && self.lookup_binding_state(&src).is_some()
         {
             let kind = if reference.mutability.is_some() {
                 OwnershipEventKind::BorrowMutable
@@ -406,53 +403,126 @@ impl Collector {
             };
             self.register_event(OwnershipEvent {
                 kind: kind.clone(),
-                line: position.start_line,
-                column: position.start_column,
+                line: pos.start_line,
+                column: pos.start_column,
                 s_id: scope_id,
-                from: Some(source_name.clone()),
+                from: Some(src.clone()),
                 to: target_name.to_string(),
                 snippet: snippet.clone(),
             });
-            if self.borrow_conflicts(&source_name, kind == OwnershipEventKind::BorrowMutable) {
+            if self.borrow_conflicts(&src, kind == OwnershipEventKind::BorrowMutable) {
                 self.register_event(OwnershipEvent {
                     kind: OwnershipEventKind::BorrowConflict,
-                    line: position.start_line,
-                    column: position.start_column,
+                    line: pos.start_line,
+                    column: pos.start_column,
                     s_id: scope_id,
-                    from: Some(source_name.clone()),
+                    from: Some(src.clone()),
                     to: target_name.to_string(),
                     snippet,
                 });
             }
             return Some(PendingBorrow {
-                source_name,
-                is_mutable: kind == OwnershipEventKind::BorrowMutable,
+                src,
+                is_mut: kind == OwnershipEventKind::BorrowMutable,
             });
         }
 
-        if let Some(source_name) = resolve_path_ident(expr)
-            && let Some(source_state) = self.lookup_binding_state(&source_name).cloned()
+        if let Expr::MethodCall(expr_method_call) = expr {
+            match self.inspect_smart_ptr_method_initializer(target_name, expr_method_call) {
+                SmartPtrInitializerResult::Unhandled => {}
+                SmartPtrInitializerResult::Handled(pending_borrow) => return pending_borrow,
+            }
+        }
+
+        if let Some(src) = resolve_path_ident(expr)
+            && let Some(src_state) = self.lookup_binding_state(&src).cloned()
         {
-            if source_state.is_reference {
+            if src_state.is_ref {
                 return None;
             }
             self.register_event(OwnershipEvent {
                 kind: OwnershipEventKind::Move,
-                line: position.start_line,
-                column: position.start_column,
+                line: pos.start_line,
+                column: pos.start_column,
                 s_id: scope_id,
-                from: Some(source_name.clone()),
+                from: Some(src.clone()),
                 to: target_name.to_string(),
                 snippet,
             });
-            self.mark_binding_moved(&source_name);
+            self.mark_binding_moved(&src);
             return None;
+        }
+        if let Expr::Call(expr_call) = expr
+            && let Some(full_path) = resolve_full_callable_path(&expr_call.func)
+        {
+            if let Some(wrapper) = is_smart_ptr_constructor(&full_path) {
+                for arg in &expr_call.args {
+                    if let Some(src) = resolve_path_ident(arg)
+                        && let Some(state) = self.lookup_binding_state(&src).cloned()
+                        && !state.is_ref
+                    {
+                        let arg_pos = range_from_span(arg.span());
+                        self.register_event(OwnershipEvent {
+                            kind: OwnershipEventKind::SmartPointerWrap {
+                                wrapper: wrapper.to_string(),
+                            },
+                            line: arg_pos.start_line,
+                            column: arg_pos.start_column,
+                            s_id: scope_id,
+                            from: Some(src.clone()),
+                            to: format!("{wrapper}<_>"),
+                            snippet: arg.to_token_stream().to_string(),
+                        });
+                        self.mark_binding_moved(&src);
+                    }
+                }
+            } else if is_refcount_clone(&full_path) {
+                for arg in &expr_call.args {
+                    let src = if let Expr::Reference(reference) = arg {
+                        resolve_path_ident(&reference.expr)
+                    } else {
+                        resolve_path_ident(arg)
+                    };
+                    if let Some(src) = src
+                        && self.lookup_binding_state(&src).is_some()
+                    {
+                        self.register_event(OwnershipEvent {
+                            kind: OwnershipEventKind::CloneRefCounted,
+                            line: pos.start_line,
+                            column: pos.start_column,
+                            s_id: scope_id,
+                            from: Some(src),
+                            to: target_name.to_string(),
+                            snippet: snippet.clone(),
+                        });
+                    }
+                }
+            } else {
+                for arg in &expr_call.args {
+                    if let Some(src) = resolve_path_ident(arg)
+                        && let Some(state) = self.lookup_binding_state(&src).cloned()
+                        && !state.is_ref
+                    {
+                        let arg_pos = range_from_span(arg.span());
+                        self.register_event(OwnershipEvent {
+                            kind: OwnershipEventKind::MoveIntoCall,
+                            line: arg_pos.start_line,
+                            column: arg_pos.start_column,
+                            s_id: scope_id,
+                            from: Some(src.clone()),
+                            to: "call_arg".to_string(),
+                            snippet: arg.to_token_stream().to_string(),
+                        });
+                        self.mark_binding_moved(&src);
+                    }
+                }
+            }
         }
 
         self.register_event(OwnershipEvent {
             kind: OwnershipEventKind::Create,
-            line: position.start_line,
-            column: position.start_column,
+            line: pos.start_line,
+            column: pos.start_column,
             s_id: scope_id,
             from: None,
             to: target_name.to_string(),
@@ -468,141 +538,148 @@ impl Collector {
     }
 
     fn inspect_return_expr(&mut self, expr: &Expr) {
-        let Some(source_name) = resolve_path_ident(expr) else {
+        let Some(src) = resolve_path_ident(expr) else {
             return;
         };
-        let Some(state) = self.lookup_binding_state(&source_name).cloned() else {
+        let Some(state) = self.lookup_binding_state(&src).cloned() else {
             return;
         };
-        if state.is_reference {
+        if state.is_ref {
             return;
         }
-        let position = range_from_span(expr.span());
+        let pos = range_from_span(expr.span());
         self.register_event(OwnershipEvent {
             kind: OwnershipEventKind::ReturnMove,
-            line: position.start_line,
-            column: position.start_column,
+            line: pos.start_line,
+            column: pos.start_column,
             s_id: self.current_scope_id(),
-            from: Some(source_name.clone()),
+            from: Some(src.clone()),
             to: "return".to_string(),
             snippet: expr.to_token_stream().to_string(),
         });
-        self.mark_binding_moved(&source_name);
+        self.mark_binding_moved(&src);
     }
 
     fn inspect_function_call(&mut self, expr_call: &ExprCall) {
-        let Some(callable_name) = resolve_callable_name(&expr_call.func) else {
+        if let Some(full_path) = resolve_full_callable_path(&expr_call.func) {
+            if let Some(wrapper) = is_smart_ptr_constructor(&full_path) {
+                self.inspect_smart_ptr_constructor(wrapper, expr_call);
+                return;
+            }
+            if is_refcount_clone(&full_path) {
+                self.inspect_refcount_clone(expr_call);
+                return;
+            }
+        }
+
+        let Some(fun) = resolve_callable_name(&expr_call.func) else {
             return;
         };
-        if callable_name == "drop" {
+        if fun == "drop" {
             self.inspect_explicit_drop(expr_call.args.first());
             return;
         }
-        let Some(signature) = self.callable_signatures.get(&callable_name).cloned() else {
+        let Some(signature) = self.call_sigs.get(&fun).cloned() else {
             return;
         };
-        for (arg, parameter) in expr_call.args.iter().zip(signature.params.iter()) {
-            self.inspect_call_argument(&callable_name, parameter, arg, false, expr_call.span());
+        for (arg, param) in expr_call.args.iter().zip(signature.params.iter()) {
+            self.inspect_call_argument(&fun, param, arg, false, expr_call.span());
         }
     }
 
     fn inspect_method_call(&mut self, expr_method_call: &ExprMethodCall) {
-        let callable_name = expr_method_call.method.to_string();
-        let Some(signature) = self.callable_signatures.get(&callable_name).cloned() else {
+        if self.inspect_smart_ptr_method_call(expr_method_call) {
+            return;
+        }
+        let fun = expr_method_call.method.to_string();
+        let Some(signature) = self.call_sigs.get(&fun).cloned() else {
             return;
         };
         let mut params = signature.params.iter();
         if signature.has_receiver
-            && let Some(receiver_param) = params.next()
+            && let Some(self_param) = params.next()
         {
             self.inspect_call_argument(
-                &callable_name,
-                receiver_param,
+                &fun,
+                self_param,
                 &expr_method_call.receiver,
                 true,
                 expr_method_call.span(),
             );
         }
-        for (arg, parameter) in expr_method_call.args.iter().zip(params) {
-            self.inspect_call_argument(
-                &callable_name,
-                parameter,
-                arg,
-                false,
-                expr_method_call.span(),
-            );
+        for (arg, param) in expr_method_call.args.iter().zip(params) {
+            self.inspect_call_argument(&fun, param, arg, false, expr_method_call.span());
         }
     }
-
     fn inspect_call_argument(
         &mut self,
         callable_name: &str,
-        parameter: &ParameterInfo,
+        param: &ParameterInfo,
         arg: &Expr,
         allow_implicit_borrow: bool,
         call_span: Span,
     ) {
-        let target = format!("{callable_name}::{}", parameter.label);
-        match parameter.flow {
+        let target = format!("{callable_name}::{}", param.label);
+        match param.flow {
             ParameterFlow::Owned => {
-                let Some(source_name) = resolve_path_ident(arg) else {
+                let Some(src) = resolve_path_ident(arg) else {
                     return;
                 };
-                let Some(state) = self.lookup_binding_state(&source_name).cloned() else {
+                let Some(state) = self.lookup_binding_state(&src).cloned() else {
                     return;
                 };
-                if state.is_reference {
+                if state.is_ref {
                     return;
                 }
-                let position = range_from_span(arg.span());
+                let pos = range_from_span(arg.span());
                 self.register_event(OwnershipEvent {
                     kind: OwnershipEventKind::MoveIntoCall,
-                    line: position.start_line,
-                    column: position.start_column,
+                    line: pos.start_line,
+                    column: pos.start_column,
                     s_id: self.current_scope_id(),
-                    from: Some(source_name.clone()),
+                    from: Some(src.clone()),
                     to: target,
                     snippet: arg.to_token_stream().to_string(),
                 });
-                self.mark_binding_moved(&source_name);
+                self.mark_binding_moved(&src);
             }
             ParameterFlow::SharedBorrow | ParameterFlow::MutableBorrow => {
-                let source_name = if allow_implicit_borrow {
+                let src = if allow_implicit_borrow {
                     resolve_path_ident(arg)
                 } else if let Expr::Reference(reference) = arg {
                     resolve_path_ident(&reference.expr)
                 } else {
                     None
                 };
-                let Some(source_name) = source_name else {
+                let Some(src) = src else {
                     return;
                 };
-                if self.lookup_binding_state(&source_name).is_none() {
+                if self.lookup_binding_state(&src).is_none() {
                     return;
                 }
-                let is_mutable = parameter.flow == ParameterFlow::MutableBorrow;
-                let kind = if is_mutable {
+                let is_mut = param.flow == ParameterFlow::MutableBorrow;
+                let kind = if is_mut {
                     OwnershipEventKind::BorrowMutable
                 } else {
                     OwnershipEventKind::BorrowShared
                 };
-                let position = range_from_span(arg.span());
+                let pos = range_from_span(arg.span());
                 self.register_event(OwnershipEvent {
                     kind: kind.clone(),
-                    line: position.start_line,
-                    column: position.start_column,
+                    line: pos.start_line,
+                    column: pos.start_column,
                     s_id: self.current_scope_id(),
-                    from: Some(source_name.clone()),
+                    from: Some(src.clone()),
                     to: target.clone(),
                     snippet: arg.to_token_stream().to_string(),
                 });
-                if self.borrow_conflicts(&source_name, is_mutable) {
+                if self.borrow_conflicts(&src, is_mut) {
                     self.register_event(OwnershipEvent {
                         kind: OwnershipEventKind::BorrowConflict,
-                        line: position.start_line,
-                        column: position.start_column,
+                        line: pos.start_line,
+                        column: pos.start_column,
                         s_id: self.current_scope_id(),
-                        from: Some(source_name.clone()),
+                        from: Some(src.clone()),
                         to: target.clone(),
                         snippet: arg.to_token_stream().to_string(),
                     });
@@ -613,7 +690,7 @@ impl Collector {
                     line: call_range.end_line,
                     column: call_range.end_column,
                     s_id: self.current_scope_id(),
-                    from: Some(source_name),
+                    from: Some(src),
                     to: target,
                     snippet: "call_end".to_string(),
                 });
@@ -625,26 +702,216 @@ impl Collector {
         let Some(arg) = arg else {
             return;
         };
-        let Some(source_name) = resolve_path_ident(arg) else {
+        let Some(src) = resolve_path_ident(arg) else {
             return;
         };
-        let Some(state) = self.lookup_binding_state(&source_name).cloned() else {
+        let Some(state) = self.lookup_binding_state(&src).cloned() else {
             return;
         };
-        if state.is_reference {
+        if state.is_ref {
             return;
         }
-        let position = range_from_span(arg.span());
+        let pos = range_from_span(arg.span());
         self.register_event(OwnershipEvent {
             kind: OwnershipEventKind::Drop,
-            line: position.start_line,
-            column: position.start_column,
+            line: pos.start_line,
+            column: pos.start_column,
             s_id: self.current_scope_id(),
             from: None,
-            to: source_name.clone(),
+            to: src.clone(),
             snippet: "drop(...)".to_string(),
         });
-        self.mark_binding_moved(&source_name);
+        self.mark_binding_moved(&src);
+    }
+    fn inspect_smart_ptr_constructor(&mut self, wrapper: &str, expr_call: &ExprCall) {
+        let scope_id = self.current_scope_id();
+        for arg in &expr_call.args {
+            let Some(src) = resolve_path_ident(arg) else {
+                continue;
+            };
+            let Some(state) = self.lookup_binding_state(&src).cloned() else {
+                continue;
+            };
+            if state.is_ref {
+                continue;
+            }
+            let arg_pos = range_from_span(arg.span());
+            self.register_event(OwnershipEvent {
+                kind: OwnershipEventKind::SmartPointerWrap {
+                    wrapper: wrapper.to_string(),
+                },
+                line: arg_pos.start_line,
+                column: arg_pos.start_column,
+                s_id: scope_id,
+                from: Some(src.clone()),
+                to: format!("{wrapper}<_>"),
+                snippet: arg.to_token_stream().to_string(),
+            });
+            self.mark_binding_moved(&src);
+        }
+    }
+    fn inspect_refcount_clone(&mut self, expr_call: &ExprCall) {
+        let pos = range_from_span(expr_call.span());
+        let scope_id = self.current_scope_id();
+        for arg in &expr_call.args {
+            let src = if let Expr::Reference(reference) = arg {
+                resolve_path_ident(&reference.expr)
+            } else {
+                resolve_path_ident(arg)
+            };
+            let Some(src) = src else {
+                continue;
+            };
+            if self.lookup_binding_state(&src).is_none() {
+                continue;
+            }
+            self.register_event(OwnershipEvent {
+                kind: OwnershipEventKind::CloneRefCounted,
+                line: pos.start_line,
+                column: pos.start_column,
+                s_id: scope_id,
+                from: Some(src),
+                to: "clone_target".to_string(),
+                snippet: expr_call.to_token_stream().to_string(),
+            });
+        }
+    }
+
+    fn inspect_smart_ptr_method_initializer(
+        &mut self,
+        target_name: &str,
+        expr_method_call: &ExprMethodCall,
+    ) -> SmartPtrInitializerResult {
+        let Some(recv) = resolve_path_ident(&expr_method_call.receiver) else {
+            return SmartPtrInitializerResult::Unhandled;
+        };
+        let Some(wrapper) = self.binding_smart_ptr_family(&recv) else {
+            return SmartPtrInitializerResult::Unhandled;
+        };
+        let method_name = expr_method_call.method.to_string();
+        let pos = range_from_span(expr_method_call.span());
+        let scope_id = self.current_scope_id();
+        let snippet = expr_method_call.to_token_stream().to_string();
+
+        match (wrapper, method_name.as_str()) {
+            ("Rc", "clone") | ("Arc", "clone") => {
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::CloneRefCounted,
+                    line: pos.start_line,
+                    column: pos.start_column,
+                    s_id: scope_id,
+                    from: Some(recv),
+                    to: target_name.to_string(),
+                    snippet,
+                });
+                SmartPtrInitializerResult::Handled(None)
+            }
+            ("RefCell", "borrow") | ("RefCell", "borrow_mut") => {
+                let is_mut = method_name == "borrow_mut";
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::InteriorBorrow { is_mutable: is_mut },
+                    line: pos.start_line,
+                    column: pos.start_column,
+                    s_id: scope_id,
+                    from: Some(recv.clone()),
+                    to: target_name.to_string(),
+                    snippet,
+                });
+                if self.borrow_conflicts(&recv, is_mut) {
+                    self.register_event(OwnershipEvent {
+                        kind: OwnershipEventKind::BorrowConflict,
+                        line: pos.start_line,
+                        column: pos.start_column,
+                        s_id: scope_id,
+                        from: Some(recv.clone()),
+                        to: target_name.to_string(),
+                        snippet: expr_method_call.to_token_stream().to_string(),
+                    });
+                }
+                SmartPtrInitializerResult::Handled(Some(PendingBorrow { src: recv, is_mut }))
+            }
+            ("Cell", "get") | ("Cell", "take") | ("Cell", "replace") => {
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::InteriorRead {
+                        wrapper: wrapper.to_string(),
+                    },
+                    line: pos.start_line,
+                    column: pos.start_column,
+                    s_id: scope_id,
+                    from: Some(recv.clone()),
+                    to: target_name.to_string(),
+                    snippet,
+                });
+                if method_name == "replace" {
+                    self.register_cell_method_arg_move(&recv, &method_name, expr_method_call);
+                }
+                SmartPtrInitializerResult::Handled(None)
+            }
+            _ => SmartPtrInitializerResult::Unhandled,
+        }
+    }
+
+    fn inspect_smart_ptr_method_call(&mut self, expr_method_call: &ExprMethodCall) -> bool {
+        let Some(recv) = resolve_path_ident(&expr_method_call.receiver) else {
+            return false;
+        };
+        let Some(wrapper) = self.binding_smart_ptr_family(&recv) else {
+            return false;
+        };
+        let method_name = expr_method_call.method.to_string();
+        let pos = range_from_span(expr_method_call.span());
+        let scope_id = self.current_scope_id();
+
+        match (wrapper, method_name.as_str()) {
+            ("Rc", "clone") | ("Arc", "clone") => {
+                self.register_event(OwnershipEvent {
+                    kind: OwnershipEventKind::CloneRefCounted,
+                    line: pos.start_line,
+                    column: pos.start_column,
+                    s_id: scope_id,
+                    from: Some(recv),
+                    to: "clone_target".to_string(),
+                    snippet: expr_method_call.to_token_stream().to_string(),
+                });
+                true
+            }
+            ("Cell", "set") | ("Cell", "replace") => {
+                self.register_cell_method_arg_move(&recv, &method_name, expr_method_call);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn register_cell_method_arg_move(
+        &mut self,
+        receiver_name: &str,
+        method_name: &str,
+        expr_method_call: &ExprMethodCall,
+    ) {
+        let Some(arg) = expr_method_call.args.first() else {
+            return;
+        };
+        let Some(src) = resolve_path_ident(arg) else {
+            return;
+        };
+        let Some(state) = self.lookup_binding_state(&src).cloned() else {
+            return;
+        };
+        if state.is_ref {
+            return;
+        }
+        let pos = range_from_span(arg.span());
+        self.register_event(OwnershipEvent {
+            kind: OwnershipEventKind::MoveIntoCall,
+            line: pos.start_line,
+            column: pos.start_column,
+            s_id: self.current_scope_id(),
+            from: Some(src.clone()),
+            to: format!("{receiver_name}.{method_name}::value"),
+            snippet: arg.to_token_stream().to_string(),
+        });
+        self.mark_binding_moved(&src);
     }
 
     fn infer_type_hint_from_local(&self, local: &Local) -> Option<String> {
@@ -661,13 +928,46 @@ impl Collector {
         match expr {
             Expr::Path(_) => resolve_path_ident(expr).and_then(|name| {
                 self.lookup_binding_state(&name)
-                    .and_then(|state| state.type_hint.clone())
+                    .and_then(|state| state.lx.clone())
             }),
-            Expr::Call(expr_call) => resolve_callable_name(&expr_call.func).and_then(|name| {
-                self.callable_signatures
-                    .get(&name)
-                    .and_then(|signature| signature.return_type_hint.clone())
-            }),
+            Expr::Call(expr_call) => {
+                if let Some(full_path) = resolve_full_callable_path(&expr_call.func) {
+                    if let Some(wrapper) = is_smart_ptr_constructor(&full_path) {
+                        return Some(format!("{wrapper}<_>"));
+                    }
+                    if is_refcount_clone(&full_path) {
+                        let src = expr_call.args.first().and_then(|arg| {
+                            if let Expr::Reference(reference) = arg {
+                                resolve_path_ident(&reference.expr)
+                            } else {
+                                resolve_path_ident(arg)
+                            }
+                        });
+                        if let Some(src) = src {
+                            return self
+                                .lookup_binding_state(&src)
+                                .and_then(|state| state.lx.clone());
+                        }
+                    }
+                }
+                resolve_callable_name(&expr_call.func).and_then(|name| {
+                    self.call_sigs
+                        .get(&name)
+                        .and_then(|signature| signature.ret_lx.clone())
+                })
+            }
+            Expr::MethodCall(expr_method_call) => {
+                let method_name = expr_method_call.method.to_string();
+                if method_name == "clone"
+                    && let Some(recv) = resolve_path_ident(&expr_method_call.receiver)
+                    && matches!(self.binding_smart_ptr_family(&recv), Some("Rc" | "Arc"))
+                {
+                    return self
+                        .lookup_binding_state(&recv)
+                        .and_then(|state| state.lx.clone());
+                }
+                None
+            }
             Expr::Reference(reference) => {
                 self.infer_type_hint_from_expr(&reference.expr)
                     .map(|inner| {
@@ -699,9 +999,9 @@ impl Collector {
                     .and_then(|state| state.lifetime.clone())
             }),
             Expr::Call(expr_call) => resolve_callable_name(&expr_call.func).and_then(|name| {
-                self.callable_signatures
+                self.call_sigs
                     .get(&name)
-                    .and_then(|signature| signature.return_lifetime.clone())
+                    .and_then(|signature| signature.ret_lt.clone())
             }),
             Expr::Reference(reference) => resolve_path_ident(&reference.expr).and_then(|name| {
                 self.lookup_binding_state(&name)
@@ -712,42 +1012,38 @@ impl Collector {
     }
 
     fn lookup_binding_state(&self, name: &str) -> Option<&BindingState> {
-        self.visible_bindings
+        self.vis
             .get(name)
             .and_then(|stack| stack.last())
-            .and_then(|variable_id| self.binding_states.get(variable_id))
+            .and_then(|variable_id| self.states.get(variable_id))
     }
 
-    fn activate_borrow(&mut self, borrower_name: &str, source_name: &str, is_mutable: bool) {
-        let Some(variable_id) = self
-            .visible_bindings
-            .get(borrower_name)
-            .and_then(|stack| stack.last())
-            .copied()
-        else {
+    fn binding_smart_ptr_family(&self, name: &str) -> Option<&'static str> {
+        self.lookup_binding_state(name)
+            .and_then(|state| state.lx.as_deref())
+            .and_then(smart_ptr_family_from_type_hint)
+    }
+
+    fn activate_borrow(&mut self, jyr: &str, src: &str, is_mut: bool) {
+        let Some(variable_id) = self.vis.get(jyr).and_then(|stack| stack.last()).copied() else {
             return;
         };
-        let source_metadata = self.lookup_binding_state(source_name).cloned();
-        if let Some(state) = self.binding_states.get_mut(&variable_id) {
-            state.borrow_source = Some(source_name.to_string());
-            state.is_reference = true;
-            if state.type_hint.is_none() {
-                state.type_hint = Some(
-                    match source_metadata
-                        .as_ref()
-                        .and_then(|source| source.type_hint.as_deref())
-                    {
-                        Some(source_type) if is_mutable => format!("&mut {source_type}"),
+        let src_meta = self.lookup_binding_state(src).cloned();
+        if let Some(state) = self.states.get_mut(&variable_id) {
+            state.jy_src = Some(src.to_string());
+            state.is_ref = true;
+            if state.lx.is_none() {
+                state.lx = Some(
+                    match src_meta.as_ref().and_then(|source| source.lx.as_deref()) {
+                        Some(source_type) if is_mut => format!("&mut {source_type}"),
                         Some(source_type) => format!("&{source_type}"),
-                        None if is_mutable => "&mut 借用".to_string(),
+                        None if is_mut => "&mut 借用".to_string(),
                         None => "&借用".to_string(),
                     },
                 );
             }
             if state.lifetime.is_none() {
-                state.lifetime = source_metadata
-                    .as_ref()
-                    .and_then(|source| source.lifetime.clone());
+                state.lifetime = src_meta.as_ref().and_then(|source| source.lifetime.clone());
             }
         }
         if let Some(variable) = self
@@ -757,66 +1053,61 @@ impl Collector {
         {
             if variable.lx.is_none() {
                 variable.lx = self
-                    .binding_states
+                    .states
                     .get(&variable_id)
-                    .and_then(|state| state.type_hint.clone());
+                    .and_then(|state| state.lx.clone());
             }
             if variable.lifetime.is_none() {
                 variable.lifetime = self
-                    .binding_states
+                    .states
                     .get(&variable_id)
                     .and_then(|state| state.lifetime.clone());
             }
         }
-        self.active_borrows
-            .entry(source_name.to_string())
+        self.act_jy
+            .entry(src.to_string())
             .or_default()
             .push(ActiveBorrow {
-                borrower_name: borrower_name.to_string(),
-                is_mutable,
+                jyr: jyr.to_string(),
+                is_mut,
             });
     }
 
     fn remove_active_borrow(&mut self, source_name: &str, borrower_name: &str) {
-        if let Some(active) = self.active_borrows.get_mut(source_name) {
-            active.retain(|borrow| borrow.borrower_name != borrower_name);
+        if let Some(active) = self.act_jy.get_mut(source_name) {
+            active.retain(|borrow| borrow.jyr != borrower_name);
             if active.is_empty() {
-                self.active_borrows.remove(source_name);
+                self.act_jy.remove(source_name);
             }
         }
     }
 
     fn borrow_conflicts(&self, source_name: &str, is_mutable: bool) -> bool {
-        let Some(active) = self.active_borrows.get(source_name) else {
+        let Some(active) = self.act_jy.get(source_name) else {
             return false;
         };
         if is_mutable {
             !active.is_empty()
         } else {
-            active.iter().any(|borrow| borrow.is_mutable)
+            active.iter().any(|borrow| borrow.is_mut)
         }
     }
 
     fn should_drop(&self, state: &BindingState) -> bool {
         matches!(state.kind, VariableKind::Local | VariableKind::Parameter)
-            && !state.is_reference
+            && !state.is_ref
             && !state.moved
     }
 
     fn mark_binding_moved(&mut self, name: &str) {
-        let Some(variable_id) = self
-            .visible_bindings
-            .get(name)
-            .and_then(|stack| stack.last())
-            .copied()
-        else {
+        let Some(variable_id) = self.vis.get(name).and_then(|stack| stack.last()).copied() else {
             return;
         };
         self.mark_binding_moved_by_id(variable_id);
     }
 
     fn mark_binding_moved_by_id(&mut self, variable_id: usize) {
-        if let Some(state) = self.binding_states.get_mut(&variable_id) {
+        if let Some(state) = self.states.get_mut(&variable_id) {
             state.moved = true;
         }
     }
@@ -1043,6 +1334,73 @@ fn resolve_callable_name(expr: &Expr) -> Option<String> {
             .last()
             .map(|segment| segment.ident.to_string()),
         Expr::Paren(paren) => resolve_callable_name(&paren.expr),
+        _ => None,
+    }
+}
+
+fn resolve_full_callable_path(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Path(expr_path) if expr_path.qself.is_none() => Some(
+            expr_path
+                .path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect(),
+        ),
+        Expr::Paren(paren) => resolve_full_callable_path(&paren.expr),
+        _ => None,
+    }
+}
+
+fn is_smart_ptr_constructor(path: &[String]) -> Option<&str> {
+    if path.len() == 2 && path[1] == "new" {
+        match path[0].as_str() {
+            "Box" | "Rc" | "Arc" | "RefCell" | "Cell" => Some(path[0].as_str()),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn is_refcount_clone(path: &[String]) -> bool {
+    path.len() == 2 && path[1] == "clone" && matches!(path[0].as_str(), "Rc" | "Arc")
+}
+
+fn smart_ptr_family_from_type_hint(type_hint: &str) -> Option<&'static str> {
+    let normalized = type_hint.replace(' ', "");
+    match () {
+        _ if normalized.starts_with("Box<")
+            || normalized.starts_with("&Box<")
+            || normalized.starts_with("&mutBox<") =>
+        {
+            Some("Box")
+        }
+        _ if normalized.starts_with("Rc<")
+            || normalized.starts_with("&Rc<")
+            || normalized.starts_with("&mutRc<") =>
+        {
+            Some("Rc")
+        }
+        _ if normalized.starts_with("Arc<")
+            || normalized.starts_with("&Arc<")
+            || normalized.starts_with("&mutArc<") =>
+        {
+            Some("Arc")
+        }
+        _ if normalized.starts_with("RefCell<")
+            || normalized.starts_with("&RefCell<")
+            || normalized.starts_with("&mutRefCell<") =>
+        {
+            Some("RefCell")
+        }
+        _ if normalized.starts_with("Cell<")
+            || normalized.starts_with("&Cell<")
+            || normalized.starts_with("&mutCell<") =>
+        {
+            Some("Cell")
+        }
         _ => None,
     }
 }
@@ -1286,5 +1644,241 @@ fn main() {
                 && event.from.as_deref() == Some("value")
                 && event.to == "mutable"
         }));
+    }
+
+    #[test]
+    fn detects_box_new_wrapping() {
+        let source = r#"
+fn main() {
+    let value = String::from("hello");
+    let boxed = Box::new(value);
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(&event.kind, OwnershipEventKind::SmartPointerWrap { wrapper } if wrapper == "Box")
+                    && event.from.as_deref() == Some("value")
+                    && event.to == "Box<_>"
+            }),
+            "应当检测到 Box::new 包裹 value"
+        );
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|event| event.kind == OwnershipEventKind::Drop && event.to == "boxed"),
+            "boxed 应在作用域结束时 Drop"
+        );
+    }
+
+    #[test]
+    fn detects_rc_new_and_clone() {
+        let source = r#"
+fn main() {
+    let value = String::from("hello");
+    let rc1 = Rc::new(value);
+    let rc2 = Rc::clone(&rc1);
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(&event.kind, OwnershipEventKind::SmartPointerWrap { wrapper } if wrapper == "Rc")
+                    && event.from.as_deref() == Some("value")
+            }),
+            "应当检测到 Rc::new 包裹"
+        );
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(&event.kind, OwnershipEventKind::CloneRefCounted)
+                    && event.from.as_deref() == Some("rc1")
+            }),
+            "应当检测到 Rc::clone 只增加引用计数"
+        );
+    }
+
+    #[test]
+    fn detects_arc_new_and_clone() {
+        let source = r#"
+fn main() {
+    let value = String::from("world");
+    let arc1 = Arc::new(value);
+    let arc2 = Arc::clone(&arc1);
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(&event.kind, OwnershipEventKind::SmartPointerWrap { wrapper } if wrapper == "Arc")
+                    && event.from.as_deref() == Some("value")
+            }),
+            " Arc::new "
+        );
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(&event.kind, OwnershipEventKind::CloneRefCounted)
+                    && event.from.as_deref() == Some("arc1")
+            }),
+            " Arc::clone 只增加引用计数"
+        );
+    }
+
+    #[test]
+    fn detects_rc_method_clone() {
+        let source = r#"
+fn main() {
+    let value = String::from("hello");
+    let rc1 = Rc::new(value);
+    let rc2 = rc1.clone();
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(&event.kind, OwnershipEventKind::CloneRefCounted)
+                    && event.from.as_deref() == Some("rc1")
+                    && event.to == "rc2"
+            }),
+            " rc1.clone() 只增加引用计数"
+        );
+    }
+
+    #[test]
+    fn detects_refcell_new_wrapping() {
+        let source = r#"
+fn main() {
+    let value = String::from("inner");
+    let cell = RefCell::new(value);
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(&event.kind, OwnershipEventKind::SmartPointerWrap { wrapper } if wrapper == "RefCell")
+                    && event.from.as_deref() == Some("value")
+                    && event.to == "RefCell<_>"
+            }),
+            " RefCell::new "
+        );
+    }
+
+    #[test]
+    fn detects_refcell_borrow_and_runtime_conflict() {
+        let source = r#"
+fn main() {
+    let value = String::from("inner");
+    let cell = RefCell::new(value);
+    let shared = cell.borrow();
+    let unique = cell.borrow_mut();
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    OwnershipEventKind::InteriorBorrow { is_mutable: false }
+                ) && event.from.as_deref() == Some("cell")
+                    && event.to == "shared"
+            }),
+            " RefCell::borrow 内部借用"
+        );
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    OwnershipEventKind::InteriorBorrow { is_mutable: true }
+                ) && event.from.as_deref() == Some("cell")
+                    && event.to == "unique"
+            }),
+            " RefCell::borrow_mut 可变内部借用"
+        );
+        assert!(
+            report.events.iter().any(|event| {
+                event.kind == OwnershipEventKind::BorrowConflict
+                    && event.from.as_deref() == Some("cell")
+                    && event.to == "unique"
+            }),
+            "RefCell 内部借用冲突"
+        );
+    }
+
+    #[test]
+    fn detects_cell_new_wrapping() {
+        let source = r#"
+fn main() {
+    let value = 42;
+    let cell = Cell::new(value);
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|event| matches!(&event.kind, OwnershipEventKind::SmartPointerWrap { wrapper } if wrapper == "Cell")),
+            " Cell::new "
+        );
+    }
+
+    #[test]
+    fn detects_cell_read_and_write_semantics() {
+        let source = r#"
+fn main() {
+    let value = 1;
+    let cell = Cell::new(value);
+    let next = 2;
+    let old = cell.replace(next);
+    let latest = 3;
+    cell.set(latest);
+    let current = cell.get();
+}
+"#;
+
+        let report = OwnershipAnalyzer::analyze_source("sample.rs", source).unwrap();
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    OwnershipEventKind::InteriorRead { wrapper } if wrapper == "Cell"
+                ) && event.from.as_deref() == Some("cell")
+                    && event.to == "old"
+            }),
+            "Cell::replace 读取旧值"
+        );
+        assert!(
+            report.events.iter().any(|event| {
+                event.kind == OwnershipEventKind::MoveIntoCall
+                    && event.from.as_deref() == Some("next")
+                    && event.to == "cell.replace::value"
+            }),
+            "新值移动进 Cell::replace"
+        );
+        assert!(
+            report.events.iter().any(|event| {
+                event.kind == OwnershipEventKind::MoveIntoCall
+                    && event.from.as_deref() == Some("latest")
+                    && event.to == "cell.set::value"
+            }),
+            "新值移动进 Cell::set"
+        );
+        assert!(
+            report.events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    OwnershipEventKind::InteriorRead { wrapper } if wrapper == "Cell"
+                ) && event.from.as_deref() == Some("cell")
+                    && event.to == "current"
+            }),
+            " Cell::get 读取当前值"
+        );
     }
 }

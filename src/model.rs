@@ -20,6 +20,10 @@ pub enum OwnershipEventKind {
     MoveIntoCall,
     ReturnMove,
     Drop,
+    SmartPointerWrap { wrapper: String },
+    CloneRefCounted,
+    InteriorBorrow { is_mutable: bool },
+    InteriorRead { wrapper: String },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -177,6 +181,41 @@ impl AnalysisReport {
                         line = event.line,
                         to = event.to
                     )),
+                    (OwnershipEventKind::SmartPointerWrap { wrapper }, _) => {
+                        output.push_str(&format!(
+                            "  第 {line} 行: {wrapper} 包裹 {from} -> {to}\n",
+                            line = event.line,
+                            from = event.from.as_deref().unwrap_or("_"),
+                            to = event.to,
+                            wrapper = wrapper,
+                        ))
+                    }
+                    (OwnershipEventKind::CloneRefCounted, _) => output.push_str(&format!(
+                        "  第 {line} 行: 引用计数克隆 {from} -> {to}\n",
+                        line = event.line,
+                        from = event.from.as_deref().unwrap_or("_"),
+                        to = event.to,
+                    )),
+                    (OwnershipEventKind::InteriorBorrow { is_mutable }, _) => {
+                        let borrow_kind = if *is_mutable {
+                            "可变内部借用"
+                        } else {
+                            "不可变内部借用"
+                        };
+                        output.push_str(&format!(
+                            "  第 {line} 行: {borrow_kind} {from} -> {to}\n",
+                            line = event.line,
+                            from = event.from.as_deref().unwrap_or("_"),
+                            to = event.to,
+                        ));
+                    }
+                    (OwnershipEventKind::InteriorRead { wrapper }, _) => output.push_str(&format!(
+                        "  第 {line} 行: {wrapper} 读取 {from} -> {to}\n",
+                        line = event.line,
+                        wrapper = wrapper,
+                        from = event.from.as_deref().unwrap_or("_"),
+                        to = event.to,
+                    )),
                     (_, None) => output.push_str(&format!(
                         "  第 {line} 行: {kind:?} => {to}\n",
                         kind = event.kind,
@@ -301,5 +340,61 @@ mod tests {
         assert!(rendered.contains("第 2 行: 不可变借用 name -> alias"));
         assert!(rendered.contains("第 5 行: Drop => user"));
         assert!(rendered.contains("第 5 行: 借用结束 name -> alias"));
+    }
+
+    #[test]
+    fn renders_smart_pointer_events_in_chinese() {
+        let report = AnalysisReport {
+            source_path: "smart.rs".to_string(),
+            scopes: Vec::new(),
+            variables: Vec::new(),
+            events: vec![
+                OwnershipEvent {
+                    kind: OwnershipEventKind::SmartPointerWrap {
+                        wrapper: "Box".to_string(),
+                    },
+                    line: 3,
+                    column: 20,
+                    s_id: 1,
+                    from: Some("value".to_string()),
+                    to: "Box<_>".to_string(),
+                    snippet: "value".to_string(),
+                },
+                OwnershipEvent {
+                    kind: OwnershipEventKind::CloneRefCounted,
+                    line: 5,
+                    column: 16,
+                    s_id: 1,
+                    from: Some("rc1".to_string()),
+                    to: "rc2".to_string(),
+                    snippet: "Rc::clone(&rc1)".to_string(),
+                },
+                OwnershipEvent {
+                    kind: OwnershipEventKind::InteriorBorrow { is_mutable: true },
+                    line: 7,
+                    column: 5,
+                    s_id: 1,
+                    from: Some("cell".to_string()),
+                    to: "ref_mut".to_string(),
+                    snippet: "cell.borrow_mut()".to_string(),
+                },
+                OwnershipEvent {
+                    kind: OwnershipEventKind::InteriorRead {
+                        wrapper: "Cell".to_string(),
+                    },
+                    line: 9,
+                    column: 5,
+                    s_id: 1,
+                    from: Some("cell".to_string()),
+                    to: "copied".to_string(),
+                    snippet: "cell.get()".to_string(),
+                },
+            ],
+        };
+        let rendered = report.render_human();
+        assert!(rendered.contains("第 3 行: Box 包裹 value -> Box<_>"));
+        assert!(rendered.contains("第 5 行: 引用计数克隆 rc1 -> rc2"));
+        assert!(rendered.contains("第 7 行: 可变内部借用 cell -> ref_mut"));
+        assert!(rendered.contains("第 9 行: Cell 读取 cell -> copied"));
     }
 }
